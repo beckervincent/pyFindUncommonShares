@@ -8,7 +8,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from impacket.smbconnection import SMBConnection, SMB2_DIALECT_002, SMB2_DIALECT_21, SMB_DIALECT, SessionError
 from sectools.windows.ldap.wrappers import get_computers_from_domain, get_servers_from_domain, get_subnets
-from sectools.windows.ldap.ldap import raw_ldap_query, init_ldap_session
+from sectools.windows.ldap.ldap import raw_ldap_query, LDAPSearchSession
 from sectools.network.domains import is_fqdn
 from sectools.network.ip import is_ipv4_cidr, is_ipv4_addr, is_ipv6_addr, expand_cidr
 from sectools.windows.crypto import parse_lm_nt_hashes
@@ -58,6 +58,79 @@ def parse_auth_identity(default_domain, username):
     return auth_domain, auth_username
 
 
+HASHES_REGEX = re.compile(r"^(?:[0-9a-fA-F]{32})?:?[0-9a-fA-F]{32}$")
+
+
+def normalize_hashes(hashes):
+    """
+    Validate the --auth-hashes value and normalize it.
+
+    Args:
+        hashes (str): Hashes in the format LM:NT, :NT or NT.
+
+    Returns:
+        str: The hashes as 'LM:NT' or ':NT', or None if no hashes were given.
+    """
+    if hashes is None:
+        return None
+    hashes = hashes.strip()
+    if not HASHES_REGEX.match(hashes):
+        raise ValueError("--auth-hashes must use the format LMHASH:NTHASH, :NTHASH or NTHASH (32 hex chars each)")
+    if ":" not in hashes:
+        hashes = ":" + hashes
+    return hashes
+
+
+def has_credentials(options):
+    """
+    Check if the options contain anything usable for an authenticated LDAP/SMB session.
+
+    Args:
+        options (argparse.Namespace): The parsed command line options.
+
+    Returns:
+        bool: True if a password, hashes, an AES key or Kerberos is set.
+    """
+    return options.auth_password is not None or options.auth_hashes is not None or options.auth_key is not None or options.auth_use_kerberos
+
+
+def ldap_will_run(options):
+    """
+    Check if LDAP queries (target discovery, subnets) will be performed.
+
+    Args:
+        options (argparse.Namespace): The parsed command line options.
+
+    Returns:
+        bool: True if LDAP queries will be performed.
+    """
+    return not options.no_ldap and options.auth_dc_ip is not None and options.auth_user is not None and has_credentials(options)
+
+
+def fill_identity_from_ccache(options):
+    """
+    Fill an empty domain and username from the principal of the KRB5CCNAME ccache.
+
+    Args:
+        options (argparse.Namespace): The parsed command line options, modified in place.
+    """
+    ccache_path = os.getenv("KRB5CCNAME")
+    if not ccache_path:
+        return
+    try:
+        from impacket.krb5.ccache import CCache
+        ccache = CCache.loadFile(ccache_path.removeprefix("FILE:"))
+        principal = ccache.principal
+    except Exception:
+        return
+    if principal is None:
+        return
+    if not options.auth_domain:
+        options.auth_domain = principal.realm["data"].decode("utf-8")
+    if not options.auth_user:
+        options.auth_user = principal.components[0]["data"].decode("utf-8")
+
+
 class MicrosoftDNS(object):
     """
     Class to interact with Microsoft DNS servers for resolving domain names to IP addresses.
@@ -71,11 +144,14 @@ class MicrosoftDNS(object):
         auth_dc_ip (str): The IP address of the domain controller.
         auth_lm_hash (str): The LM hash for authentication.
         auth_nt_hash (str): The NT hash for authentication.
+        auth_key (str): The AES key for Kerberos authentication.
+        auth_use_kerberos (bool): Use Kerberos authentication.
+        auth_kdcHost (str): FQDN or IP of the KDC / domain controller (used for Kerberos).
     """
 
     __wildcard_dns_cache = {}
 
-    def __init__(self, dnsserver, auth_domain, auth_username, auth_password, auth_dc_ip, auth_lm_hash, auth_nt_hash, use_ldaps=False, verbose=False):
+    def __init__(self, dnsserver, auth_domain, auth_username, auth_password, auth_dc_ip, auth_lm_hash, auth_nt_hash, auth_key=None, auth_use_kerberos=False, auth_kdcHost=None, use_ldaps=False, verbose=False):
         super(MicrosoftDNS, self).__init__()
         self.dnsserver = dnsserver
         self.verbose = verbose
@@ -85,6 +161,9 @@ class MicrosoftDNS(object):
         self.auth_dc_ip = auth_dc_ip
         self.auth_lm_hash = auth_lm_hash
         self.auth_nt_hash = auth_nt_hash
+        self.auth_key = auth_key
+        self.auth_use_kerberos = auth_use_kerberos
+        self.auth_kdcHost = auth_kdcHost
         self.use_ldaps = use_ldaps
 
     def resolve(self, target_name):
@@ -177,39 +256,40 @@ class MicrosoftDNS(object):
             dict: A dictionary containing information about wildcard DNS entries found in the Microsoft DNS server.
         """
 
-        ldap_server, ldap_session = init_ldap_session(
+        ldap_search_session = LDAPSearchSession(
             auth_domain=self.auth_domain,
             auth_dc_ip=self.auth_dc_ip,
             auth_username=self.auth_username,
             auth_password=self.auth_password,
             auth_lm_hash=self.auth_lm_hash,
             auth_nt_hash=self.auth_nt_hash,
+            auth_key=self.auth_key,
+            use_kerberos=self.auth_use_kerberos,
+            kdcHost=self.auth_kdcHost,
             use_ldaps=self.use_ldaps
         )
 
         # Wildcard records can be stored in domain-wide and forest-wide DNS application partitions,
         # or in legacy (Windows 2000 compatible) zones stored in the domain partition
         target_dns = [
-            "CN=MicrosoftDNS,DC=DomainDnsZones," + ldap_server.info.other["defaultNamingContext"][0],
-            "CN=MicrosoftDNS,DC=ForestDnsZones," + ldap_server.info.other["rootDomainNamingContext"][0],
-            "CN=MicrosoftDNS,CN=System," + ldap_server.info.other["defaultNamingContext"][0],
+            "CN=MicrosoftDNS,DC=DomainDnsZones," + ldap_search_session.naming_context("defaultNamingContext"),
+            "CN=MicrosoftDNS,DC=ForestDnsZones," + ldap_search_session.naming_context("rootDomainNamingContext"),
+            "CN=MicrosoftDNS,CN=System," + ldap_search_session.naming_context("defaultNamingContext"),
         ]
 
         results = {}
         suffixes = {}
         for target_dn in target_dns:
             try:
-                ldapresults = list(ldap_session.extend.standard.paged_search(target_dn, "(&(objectClass=dnsNode)(dc=\\2A))", attributes=["distinguishedName", "dNSTombstoned"]))
+                ldapresults = ldap_search_session.paged_search(target_dn, "(&(objectClass=dnsNode)(dc=\\2A))", ["distinguishedName", "dNSTombstoned"])
             except Exception as e:
                 if self.verbose:
                     print("[debug] Could not search wildcard DNS entries in '%s': %s" % (target_dn, e))
                 continue
 
-            for entry in ldapresults:
-                if entry['type'] != 'searchResEntry':
-                    continue
-                results[entry['dn']] = entry["attributes"]
-                suffixes[entry['dn']] = target_dn
+            for dn, attributes in ldapresults:
+                results[dn] = attributes
+                suffixes[dn] = target_dn
 
         if len(results.keys()) != 0:
             print("[!] WARNING! Wildcard DNS entries found, dns resolution will not be consistent.")
@@ -480,10 +560,10 @@ def parseArgs():
     cred = secret.add_mutually_exclusive_group()
     cred.add_argument("--no-pass", default=False, action="store_true", help="Don't ask for password (useful for -k)")
     cred.add_argument("-ap", "--auth-password", default=None, type=str, help="Password of the domain account.")
-    cred.add_argument("-ah", "--auth-hashes", default=None, type=str, help="LM:NT hashes to pass the hash for this user.")
+    cred.add_argument("-ah", "--auth-hashes", default=None, type=str, help="LM:NT hashes to pass the hash for this user (LM:NT, :NT or NT). Combine with -k for overpass-the-hash.")
     cred.add_argument("--aes-key", dest="auth_key", action="store", metavar="hex key", help="AES key to use for Kerberos Authentication (128 or 256 bits)")
-    secret.add_argument("-k", "--kerberos", dest="auth_use_kerberos", action="store_true", help="Use Kerberos authentication. Grabs credentials from .ccache file (KRB5CCNAME) based on target parameters. If valid credentials cannot be found, it will use the ones specified in the command line")
-    secret.add_argument("--kdcHost", dest="auth_kdcHost", default=None, type=strip_cli_value, help="IP of the domain controller.")
+    secret.add_argument("-k", "--kerberos", dest="auth_use_kerberos", action="store_true", help="Use Kerberos authentication. Grabs credentials from .ccache file (KRB5CCNAME) based on target parameters. If valid credentials cannot be found, it will use the ones specified in the command line (password, NT hash or AES key)")
+    secret.add_argument("--kdcHost", dest="auth_kdcHost", default=None, type=strip_cli_value, help="FQDN or IP of the domain controller / KDC (required for Kerberos LDAP queries).")
 
     # Shares
     shares = parser.add_argument_group("Shares")
@@ -512,7 +592,30 @@ def parseArgs():
     except ValueError as e:
         parser.error(str(e))
 
-    if options.auth_password is None and options.no_pass == False and options.auth_hashes is None:
+    try:
+        options.auth_hashes = normalize_hashes(options.auth_hashes)
+    except ValueError as e:
+        parser.error(str(e))
+
+    # AES key implies Kerberos
+    if options.auth_key is not None:
+        options.auth_use_kerberos = True
+
+    if options.auth_use_kerberos:
+        # Domain/username may come from the KRB5CCNAME ccache
+        fill_identity_from_ccache(options)
+        if options.auth_user is None:
+            options.auth_user = ""
+
+        if ldap_will_run(options):
+            # LDAP over Kerberos targets ldap/<fqdn>; an IP in --kdcHost is resolved via the rootDSE
+            if options.auth_kdcHost is None:
+                print("[!] Specify KDC's Hostname of FQDN using the argument --kdcHost")
+                exit()
+            if not options.auth_domain:
+                parser.error("Kerberos LDAP queries require --auth-domain (or DOMAIN\\user in --auth-user, or a KRB5CCNAME ccache)")
+
+    if options.auth_user and options.auth_password is None and options.no_pass == False and options.auth_hashes is None and options.auth_key is None:
         print("[+] No password or hashes provided and --no-pass is '%s'" % options.no_pass)
         from getpass import getpass
         if options.auth_domain is not None:
@@ -575,8 +678,8 @@ def print_results(options, shareData):
         if shareData["share"]["name"].endswith('$') and options.ignore_hidden_shares:
             # Do not print hidden shares
             do_print_results = False
-        if ("STYPE_PRINTQ" in shareData["share"]["type"]["stype_flags"]) and options.ignore_hidden_shares:
-            # Do not print hidden shares
+        if ("STYPE_PRINTQ" in shareData["share"]["type"]["stype_flags"]) and (options.ignore_print_queues or options.ignore_hidden_shares):
+            # Do not print print queues (-iP, also hidden by -iH)
             do_print_results = False
         if (shareData["share"]["name"] in options.ignored_shares):
             # Ignore this specific share from the deny list
@@ -725,9 +828,10 @@ def init_smb_session(options, target_ip, domain, username, password, address, lm
             print("[debug] SMBv3.0 dialect used")
     #
     if options.auth_use_kerberos is True:
-        smbClient.kerberosLogin(username, password, domain, lmhash, nthash, options.auth_key, options.auth_dc_ip)
+        kdc_host = options.auth_dc_ip if options.auth_dc_ip is not None else options.auth_kdcHost
+        smbClient.kerberosLogin(username or "", password or "", domain, lmhash, nthash, options.auth_key, kdc_host)
     else:
-        smbClient.login(username, password, domain, lmhash, nthash)
+        smbClient.login(username or "", password or "", domain, lmhash, nthash)
     #
     if smbClient.isGuestSession() > 0:
         if debug:
@@ -759,7 +863,13 @@ def worker(options, target, domain, username, password, lmhash, nthash, results,
     if target_ip is not None:
         if is_port_open(target_ip, 445):
             try:
-                smbClient = init_smb_session(options, target_ip, domain, username, password, target_ip, lmhash, nthash)
+                # With Kerberos, connect by name so the ticket targets cifs/<fqdn>
+                address = target_name if (options.auth_use_kerberos and target_type.lower() == "fqdn") else target_ip
+                if options.auth_use_kerberos and target_type.lower() != "fqdn" and options.debug:
+                    lock.acquire()
+                    print("[debug] Kerberos authentication against IP target '%s' will likely fail (no hostname for SPN)" % target_ip)
+                    lock.release()
+                smbClient = init_smb_session(options, target_ip, domain, username, password, address, lmhash, nthash)
 
                 resp = smbClient.listShares()
 
@@ -825,27 +935,38 @@ def worker(options, target, domain, username, password, lmhash, nthash, results,
 def load_targets(options):
     targets = []
 
+    # LDAP errors are fatal unless other target sources were given
+    has_other_targets = len(options.target) != 0 or len(options.target_url) != 0 or options.targets_file is not None or options.targets_urls_file is not None
+
     # Loading targets from domain computers
-    if not options.no_ldap:
-        if options.auth_dc_ip is not None and options.auth_user is not None and (options.auth_password is not None or options.auth_hashes is not None) and options.target_ldap_query is None:
-            if options.debug:
-                print("[debug] Loading targets from computers in the domain '%s'" % options.target_domain)
+    if ldap_will_run(options) and options.target_ldap_query is None:
+        if options.debug:
+            print("[debug] Loading targets from computers in the domain '%s'" % options.target_domain)
+        try:
             targets += get_computers_from_domain(
                 auth_domain=options.auth_domain,
                 auth_dc_ip=options.auth_dc_ip,
                 auth_username=options.auth_user,
                 auth_password=options.auth_password,
                 auth_hashes=options.auth_hashes,
-                auth_key=None,
+                auth_key=options.auth_key,
+                use_kerberos=options.auth_use_kerberos,
+                kdcHost=options.auth_kdcHost,
                 use_ldaps=options.ldaps,
                 __print=False
             )
+        except Exception as e:
+            if not has_other_targets:
+                raise
+            if options.debug:
+                traceback.print_exc()
+            print("[!] Could not load computers from LDAP: %s. Continuing with other target sources." % e)
 
     # Loading targets from domain computers
-    if not options.no_ldap:
-        if options.auth_dc_ip is not None and options.auth_user is not None and (options.auth_password is not None or options.auth_hashes is not None) and options.target_ldap_query is not None:
-            if options.debug:
-                print("[debug] Loading targets from specfic LDAP query '%s'" % options.target_ldap_query)
+    if ldap_will_run(options) and options.target_ldap_query is not None:
+        if options.debug:
+            print("[debug] Loading targets from specfic LDAP query '%s'" % options.target_ldap_query)
+        try:
             computers = raw_ldap_query(
                 auth_domain=options.auth_domain,
                 auth_dc_ip=options.auth_dc_ip,
@@ -853,29 +974,51 @@ def load_targets(options):
                 auth_password=options.auth_password,
                 auth_hashes=options.auth_hashes,
                 query=options.target_ldap_query,
+                auth_key=options.auth_key,
+                use_kerberos=options.auth_use_kerberos,
+                kdcHost=options.auth_kdcHost,
                 use_ldaps=options.ldaps,
                 attributes=["dNSHostName"]
             )
             for _, computer in computers.items():
                 dnshostname = computer.get("dNSHostName")
-                if dnshostname:
+                # Without the server schema (Kerberos), dNSHostName is returned as a list
+                if isinstance(dnshostname, list):
+                    for value in dnshostname:
+                        if value:
+                            targets.append(value)
+                elif dnshostname:
                     targets.append(dnshostname)
+        except Exception as e:
+            if not has_other_targets:
+                raise
+            if options.debug:
+                traceback.print_exc()
+            print("[!] Could not load computers from LDAP: %s. Continuing with other target sources." % e)
 
     # Loading targets from subnetworks of the domain
-    if not options.no_ldap:
-        if options.subnets and options.auth_dc_ip is not None and options.auth_user is not None and (options.auth_password is not None or options.auth_hashes is not None):
-            if options.debug:
-                print("[debug] Loading targets from subnetworks of the domain '%s'" % options.target_domain)
+    if options.subnets and ldap_will_run(options):
+        if options.debug:
+            print("[debug] Loading targets from subnetworks of the domain '%s'" % options.target_domain)
+        try:
             targets += get_subnets(
                 auth_domain=options.auth_domain,
                 auth_dc_ip=options.auth_dc_ip,
                 auth_username=options.auth_user,
                 auth_password=options.auth_password,
                 auth_hashes=options.auth_hashes,
-                auth_key=None,
+                auth_key=options.auth_key,
+                use_kerberos=options.auth_use_kerberos,
+                kdcHost=options.auth_kdcHost,
                 use_ldaps=options.ldaps,
                 __print=True
             )
+        except Exception as e:
+            if not has_other_targets:
+                raise
+            if options.debug:
+                traceback.print_exc()
+            print("[!] Could not load subnets from LDAP: %s. Continuing with other target sources." % e)
 
     # Loading targets line by line from a targets file
     if options.targets_file is not None:
@@ -945,20 +1088,11 @@ if __name__ == '__main__':
     options = parseArgs()
 
     # Parse hashes
-    if options.auth_hashes is not None:
-        if ":" not in options.auth_hashes:
-            options.auth_hashes = ":" + options.auth_hashes
     auth_lm_hash, auth_nt_hash = parse_lm_nt_hashes(options.auth_hashes)
 
-    # Use AES Authentication key if available
-    if options.auth_key is not None:
-        options.auth_use_kerberos = True
-    if options.auth_use_kerberos is True and options.auth_kdcHost is None:
-        print("[!] Specify KDC's Hostname of FQDN using the argument --kdcHost")
-        exit()
-
     try:
-        if options.auth_dc_ip is not None and options.auth_user is not None and (options.auth_password is not None or options.auth_hashes is not None):
+        # Wildcard DNS check also runs with --no-ldap; Kerberos LDAP needs --kdcHost
+        if options.auth_dc_ip is not None and options.auth_user is not None and has_credentials(options) and (not options.auth_use_kerberos or options.auth_kdcHost is not None):
             mdns = MicrosoftDNS(
                 dnsserver=options.auth_dc_ip,
                 auth_domain=options.auth_domain,
@@ -967,6 +1101,9 @@ if __name__ == '__main__':
                 auth_dc_ip=options.auth_dc_ip,
                 auth_lm_hash=auth_lm_hash,
                 auth_nt_hash=auth_nt_hash,
+                auth_key=options.auth_key,
+                auth_use_kerberos=options.auth_use_kerberos,
+                auth_kdcHost=options.auth_kdcHost,
                 use_ldaps=options.ldaps,
                 verbose=options.verbose
             )

@@ -1,5 +1,5 @@
-impacket
+impacket>=0.13.0
 xlsxwriter
-sectools>=1.5.1
+sectools>=1.5.2
 pycryptodome
 dnspython

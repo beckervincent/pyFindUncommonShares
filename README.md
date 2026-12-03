@@ -48,6 +48,21 @@
     ```
 
    When `--auth-user` uses the `DOMAIN\user` format, that domain is used for LDAP and SMB authentication. `--auth-domain` remains the target domain. Quote the username so the shell preserves the backslash.
+
+ + Authenticate with an NT hash (pass-the-hash):
+    ```
+    ./FindUncommonShares.py -au user -ah 'aad3b435b51404eeaad3b435b51404ee:8846f7eaee8fb117ad06bdd830b7586c' -ad DOMAIN --auth-dc-ip 192.168.1.71
+    ```
+
+ + Authenticate with Kerberos (ccache, password, NT hash or AES key):
+    ```
+    export KRB5CCNAME=user.ccache
+    ./FindUncommonShares.py -k --no-pass -au user -ad DOMAIN.LOCAL --auth-dc-ip 192.168.1.71 --kdcHost DC01.DOMAIN.LOCAL
+    ./FindUncommonShares.py -k -au user -ah ':8846f7eaee8fb117ad06bdd830b7586c' -ad DOMAIN.LOCAL --auth-dc-ip 192.168.1.71 --kdcHost DC01.DOMAIN.LOCAL
+    ./FindUncommonShares.py --aes-key <hex> -au user -ad DOMAIN.LOCAL --auth-dc-ip 192.168.1.71 --kdcHost DC01.DOMAIN.LOCAL
+    ```
+
+   With Kerberos, `--kdcHost` accepts the DC FQDN or IP (an IP is resolved to the FQDN via the rootDSE for the `ldap/<fqdn>` SPN); it is only required when LDAP queries run. Domain and username are taken from the `KRB5CCNAME` ticket when omitted. SMB targets are contacted by hostname (`cifs/<fqdn>`), so IP/CIDR targets will generally fail. If an LDAP query fails, the run stops unless other target sources (`-tt`, `-tf`, `-tu`, `-tU`) were given; then it warns and continues with those. DCs enforcing LDAP signing or channel binding are supported (sectools retries those binds with impacket, signed and sealed on port 389, channel binding with `--ldaps`). If a DC rejects NTLM/Kerberos binds over LDAPS (Samba default), a password falls back to a simple bind over TLS.
    
 ## Usage
 
@@ -103,12 +118,12 @@ Credentials:
   -ap AUTH_PASSWORD, --auth-password AUTH_PASSWORD
                         Password of the domain account.
   -ah AUTH_HASHES, --auth-hashes AUTH_HASHES
-                        LM:NT hashes to pass the hash for this user.
+                        LM:NT hashes to pass the hash for this user (LM:NT, :NT or NT). Combine with -k for overpass-the-hash.
   --aes-key hex key     AES key to use for Kerberos Authentication (128 or 256 bits)
   -k, --kerberos        Use Kerberos authentication. Grabs credentials from .ccache file (KRB5CCNAME) based on target parameters. If valid credentials cannot
-                        be found, it will use the ones specified in the command line
+                        be found, it will use the ones specified in the command line (password, NT hash or AES key)
   --kdcHost AUTH_KDCHOST
-                        IP of the domain controller.
+                        FQDN or IP of the domain controller / KDC (required for Kerberos LDAP queries).
 
 Shares:
   --check-user-access   Check if current user can access the share.
